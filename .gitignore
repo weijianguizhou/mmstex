@@ -1,0 +1,7 @@
+/build/
+/.mmstex/
+/.vs/
+/out/
+CMakeUserPresets.json
+*.user
+
