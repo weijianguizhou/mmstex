@@ -14,6 +14,8 @@ private slots:
     void parsesWarnings();
     void parsesBangErrorsWithLineContext();
     void ignoresBenignLogLines();
+    void attributesWarningsToIncludedFiles();
+    void parsesMultilineWarningsAndDeduplicates();
 };
 
 void LogParserTests::parsesLocatedErrors()
@@ -100,6 +102,52 @@ void LogParserTests::ignoresBenignLogLines()
         "Overfull \\hbox (12.0pt too wide) in paragraph at lines 10--12\n"
         "Output written on main.pdf (1 page).\n");
     QVERIFY(LogParser::parse(log, QDir::tempPath(), QStringLiteral("main.tex")).isEmpty());
+}
+
+void LogParserTests::attributesWarningsToIncludedFiles()
+{
+    const QString base = QDir::tempPath() + QStringLiteral("/mmstex-stack-base");
+    const QString root =
+        QDir::cleanPath(QDir(base).absoluteFilePath(QStringLiteral("main.tex")));
+    const QString chapter =
+        QDir::cleanPath(QDir(base).absoluteFilePath(QStringLiteral("chapters/ch1.tex")));
+    const QString log = QStringLiteral(
+        "(./main.tex\n"
+        "LaTeX Warning: Reference `a' undefined on input line 10.\n"
+        "(./chapters/ch1.tex\n"
+        "LaTeX Warning: Reference `b' undefined on input line 4.\n"
+        ")\n"
+        "LaTeX Warning: Reference `c' undefined on input line 12.\n"
+        ")\n");
+
+    const QVector<Issue> issues = LogParser::parse(log, base, root);
+    QCOMPARE(issues.size(), 3);
+    QCOMPARE(issues.at(0).file, root);
+    QCOMPARE(issues.at(0).line, 10);
+    QCOMPARE(issues.at(1).file, chapter);
+    QCOMPARE(issues.at(1).line, 4);
+    QCOMPARE(issues.at(2).file, root);
+    QCOMPARE(issues.at(2).line, 12);
+}
+
+void LogParserTests::parsesMultilineWarningsAndDeduplicates()
+{
+    const QString log = QStringLiteral(
+        "Package hyperref Warning: Token not allowed in a PDF string (Unicode):\n"
+        "(hyperref)                removing `math shift' on input line 42.\n"
+        "Package hyperref Warning: Token not allowed in a PDF string (Unicode):\n"
+        "(hyperref)                removing `math shift' on input line 42.\n"
+        "pdfTeX warning (ext4): destination with the same identifier "
+        "(name{sec:x}) has been already used, duplicate ignored\n");
+
+    const QVector<Issue> issues =
+        LogParser::parse(log, QDir::tempPath(), QStringLiteral("main.tex"));
+    QCOMPARE(issues.size(), 2);
+    QVERIFY(issues.at(0).severity == IssueSeverity::Warning);
+    QCOMPARE(issues.at(0).line, 42);
+    QVERIFY(issues.at(0).message.contains(QStringLiteral("removing")));
+    QVERIFY(issues.at(1).severity == IssueSeverity::Warning);
+    QVERIFY(issues.at(1).message.startsWith(QStringLiteral("pdfTeX warning")));
 }
 
 QTEST_GUILESS_MAIN(LogParserTests)

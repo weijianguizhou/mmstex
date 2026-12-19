@@ -7,35 +7,6 @@
 
 namespace {
 
-int findUnescapedDollar(const QString &text, int from, bool doubleDollar)
-{
-    for (int i = from; i < text.size(); ++i) {
-        if (text.at(i) == QLatin1Char('\\')) {
-            ++i; // Skip the escaped character (including \$ and \\).
-            continue;
-        }
-        if (text.at(i) != QLatin1Char('$'))
-            continue;
-        if (!doubleDollar)
-            return i;
-        if (i + 1 < text.size() && text.at(i + 1) == QLatin1Char('$'))
-            return i;
-    }
-    return -1;
-}
-
-int findControlSymbolClose(const QString &text, int from, QChar symbol)
-{
-    for (int i = from; i < text.size(); ++i) {
-        if (text.at(i) != QLatin1Char('\\'))
-            continue;
-        if (i + 1 < text.size() && text.at(i + 1) == symbol)
-            return i;
-        ++i; // Skip the escaped character.
-    }
-    return -1;
-}
-
 } // namespace
 
 TexHighlighter::TexHighlighter(QTextDocument *document)
@@ -94,21 +65,53 @@ void TexHighlighter::highlightBlock(const QString &text)
         }
 
         if (state != Normal) {
+            // Inside math, % still starts a TeX comment that lasts to the end
+            // of the line; the math state itself continues on the next line.
             int close = -1;
             int closeLength = 1;
-            if (state == InlineDollar) {
-                close = findUnescapedDollar(text, i, false);
-            } else if (state == DisplayDollar) {
-                close = findUnescapedDollar(text, i, true);
-                closeLength = 2;
-            } else if (state == DisplayBracket) {
-                close = findControlSymbolClose(text, i, QLatin1Char(']'));
-                closeLength = 2;
-            } else if (state == InlineParen) {
-                close = findControlSymbolClose(text, i, QLatin1Char(')'));
-                closeLength = 2;
+            int comment = -1;
+            for (int j = i; j < length; ++j) {
+                const QChar c = text.at(j);
+                if (c == QLatin1Char('%')) {
+                    comment = j;
+                    break;
+                }
+                if (c == QLatin1Char('\\')) {
+                    if (state == DisplayBracket && j + 1 < length
+                        && text.at(j + 1) == QLatin1Char(']')) {
+                        close = j;
+                        closeLength = 2;
+                        break;
+                    }
+                    if (state == InlineParen && j + 1 < length
+                        && text.at(j + 1) == QLatin1Char(')')) {
+                        close = j;
+                        closeLength = 2;
+                        break;
+                    }
+                    ++j;
+                    continue;
+                }
+                if (state == InlineDollar && c == QLatin1Char('$')) {
+                    close = j;
+                    closeLength = 1;
+                    break;
+                }
+                if (state == DisplayDollar && c == QLatin1Char('$')
+                    && j + 1 < length && text.at(j + 1) == QLatin1Char('$')) {
+                    close = j;
+                    closeLength = 2;
+                    break;
+                }
             }
 
+            if (comment >= 0) {
+                if (comment > i)
+                    setFormat(i, comment - i, m_mathFormat);
+                setFormat(comment, length - comment, m_commentFormat);
+                i = length;
+                break;
+            }
             if (close < 0) {
                 setFormat(i, length - i, m_mathFormat);
                 i = length;

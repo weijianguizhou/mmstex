@@ -1,5 +1,6 @@
 /build/
-/.mmstex/
+/dist/
+.mmstex/
 /.vs/
 /out/
 CMakeUserPresets.json

@@ -5,12 +5,29 @@
 #include <QColor>
 #include <QFontDatabase>
 #include <QFontMetricsF>
+#include <QKeyEvent>
 #include <QPainter>
 #include <QPalette>
 #include <QPaintEvent>
 #include <QResizeEvent>
 #include <QTextBlock>
+#include <QTextCursor>
+#include <QWheelEvent>
 #include <QtMath>
+
+namespace {
+
+constexpr int kIndentWidth = 4;
+constexpr int kMinPointSize = 6;
+constexpr int kMaxPointSize = 48;
+constexpr int kTabStopSpaces = 4;
+
+struct LineEdit {
+    int blockPosition = 0;
+    int removeLength = 0;
+};
+
+} // namespace
 
 class LineNumberArea final : public QWidget {
 public:
@@ -39,13 +56,14 @@ TexEditor::TexEditor(QWidget *parent)
     : QPlainTextEdit(parent)
 {
     QFont editorFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    editorFont.setPointSize(11);
+    editorFont.setPointSize(m_pointSize);
     editorFont.setStyleHint(QFont::Monospace);
     setFont(editorFont);
 
     setFrameShape(QFrame::NoFrame);
     setLineWrapMode(QPlainTextEdit::NoWrap);
-    setTabStopDistance(QFontMetricsF(editorFont).horizontalAdvance(QLatin1Char(' ')) * 4.0);
+    setTabStopDistance(QFontMetricsF(editorFont).horizontalAdvance(QLatin1Char(' '))
+                       * kTabStopSpaces);
 
     QPalette editorPalette = palette();
     editorPalette.setColor(QPalette::Base, QColor(QStringLiteral("#fffdf8")));
@@ -91,6 +109,182 @@ void TexEditor::setUntitledName(const QString &name)
     m_untitledName = name;
 }
 
+LineEnding TexEditor::lineEnding() const
+{
+    return m_lineEnding;
+}
+
+void TexEditor::setLineEnding(LineEnding lineEnding)
+{
+    m_lineEnding = lineEnding;
+}
+
+bool TexEditor::hasDiskState() const
+{
+    return m_hasDiskState;
+}
+
+QDateTime TexEditor::diskModified() const
+{
+    return m_diskModified;
+}
+
+qint64 TexEditor::diskSize() const
+{
+    return m_diskSize;
+}
+
+void TexEditor::setDiskState(const QDateTime &modified, qint64 size)
+{
+    m_diskModified = modified;
+    m_diskSize = size;
+    m_hasDiskState = true;
+}
+
+void TexEditor::clearDiskState()
+{
+    m_diskModified = QDateTime();
+    m_diskSize = -1;
+    m_hasDiskState = false;
+}
+
+int TexEditor::editorPointSize() const
+{
+    return m_pointSize;
+}
+
+void TexEditor::setEditorPointSize(int pointSize)
+{
+    const int clamped = qBound(kMinPointSize, pointSize, kMaxPointSize);
+    if (clamped == m_pointSize && font().pointSize() == clamped)
+        return;
+    m_pointSize = clamped;
+    QFont editorFont = font();
+    editorFont.setPointSize(m_pointSize);
+    setFont(editorFont);
+    m_lineNumberArea->setFont(editorFont);
+    setTabStopDistance(QFontMetricsF(editorFont).horizontalAdvance(QLatin1Char(' '))
+                       * kTabStopSpaces);
+    updateLineNumberAreaWidth(0);
+    m_lineNumberArea->update();
+    emit pointSizeChanged(m_pointSize);
+}
+
+void TexEditor::indentSelection()
+{
+    if (isReadOnly())
+        return;
+    QTextCursor cursor = textCursor();
+    QTextDocument *doc = document();
+
+    if (!cursor.hasSelection()) {
+        const int column = cursor.positionInBlock();
+        const int spaces = kIndentWidth - (column % kIndentWidth);
+        cursor.insertText(QString(spaces, QLatin1Char(' ')));
+        setTextCursor(cursor);
+        return;
+    }
+
+    const int selectionStart = cursor.selectionStart();
+    const int selectionEnd = cursor.selectionEnd();
+    QTextBlock first = doc->findBlock(selectionStart);
+    QTextBlock last = doc->findBlock(selectionEnd);
+    if (last != first && selectionEnd == last.position())
+        last = last.previous();
+
+    const QString indent(kIndentWidth, QLatin1Char(' '));
+    int lineCount = 0;
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (QTextBlock block = first; block.isValid(); block = block.next()) {
+        QTextCursor lineCursor(block);
+        lineCursor.movePosition(QTextCursor::StartOfBlock);
+        lineCursor.insertText(indent);
+        ++lineCount;
+        if (block == last)
+            break;
+    }
+    edit.endEditBlock();
+
+    const int maxPosition = qMax(0, doc->characterCount() - 1);
+    QTextCursor result(doc);
+    result.setPosition(qMin(selectionStart + kIndentWidth, maxPosition));
+    result.setPosition(qMin(selectionEnd + kIndentWidth * lineCount, maxPosition),
+                       QTextCursor::KeepAnchor);
+    setTextCursor(result);
+}
+
+void TexEditor::unindentSelection()
+{
+    if (isReadOnly())
+        return;
+    QTextCursor cursor = textCursor();
+    QTextDocument *doc = document();
+
+    const bool hasSelection = cursor.hasSelection();
+    const int selectionStart = hasSelection ? cursor.selectionStart() : cursor.position();
+    const int selectionEnd = hasSelection ? cursor.selectionEnd() : cursor.position();
+
+    QTextBlock first = doc->findBlock(selectionStart);
+    QTextBlock last = doc->findBlock(selectionEnd);
+    if (hasSelection && last != first && selectionEnd == last.position())
+        last = last.previous();
+
+    QVector<LineEdit> edits;
+    for (QTextBlock block = first; block.isValid(); block = block.next()) {
+        const QString text = block.text();
+        int remove = 0;
+        if (text.startsWith(QLatin1Char('\t'))) {
+            remove = 1;
+        } else {
+            while (remove < kIndentWidth && remove < text.size()
+                   && text.at(remove) == QLatin1Char(' ')) {
+                ++remove;
+            }
+        }
+        if (remove > 0)
+            edits.append({block.position(), remove});
+        if (block == last)
+            break;
+    }
+
+    if (edits.isEmpty())
+        return;
+
+    const auto removedBefore = [&edits](int position) {
+        int removed = 0;
+        for (const LineEdit &edit : edits) {
+            if (edit.blockPosition + edit.removeLength <= position) {
+                removed += edit.removeLength;
+            } else if (edit.blockPosition < position) {
+                removed += position - edit.blockPosition;
+            }
+        }
+        return removed;
+    };
+
+    const int newStart = selectionStart - removedBefore(selectionStart);
+    const int newEnd = selectionEnd - removedBefore(selectionEnd);
+
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (int i = edits.size() - 1; i >= 0; --i) {
+        QTextCursor removeCursor(doc);
+        removeCursor.setPosition(edits.at(i).blockPosition);
+        removeCursor.setPosition(edits.at(i).blockPosition + edits.at(i).removeLength,
+                                 QTextCursor::KeepAnchor);
+        removeCursor.removeSelectedText();
+    }
+    edit.endEditBlock();
+
+    const int maxPosition = qMax(0, doc->characterCount() - 1);
+    QTextCursor result(doc);
+    result.setPosition(qMin(newStart, maxPosition));
+    if (hasSelection)
+        result.setPosition(qMin(newEnd, maxPosition), QTextCursor::KeepAnchor);
+    setTextCursor(result);
+}
+
 int TexEditor::lineNumberAreaWidth() const
 {
     int digits = 1;
@@ -125,6 +319,37 @@ void TexEditor::resizeEvent(QResizeEvent *event)
     const QRect contents = contentsRect();
     m_lineNumberArea->setGeometry(
         QRect(contents.left(), contents.top(), lineNumberAreaWidth(), contents.height()));
+}
+
+void TexEditor::wheelEvent(QWheelEvent *event)
+{
+    if (event->modifiers() & Qt::ControlModifier) {
+        const int delta = event->angleDelta().y();
+        if (delta > 0)
+            setEditorPointSize(m_pointSize + 1);
+        else if (delta < 0)
+            setEditorPointSize(m_pointSize - 1);
+        event->accept();
+        return;
+    }
+    QPlainTextEdit::wheelEvent(event);
+}
+
+void TexEditor::keyPressEvent(QKeyEvent *event)
+{
+    const bool hasCommandModifier =
+        (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) != 0;
+    if (!hasCommandModifier && event->key() == Qt::Key_Tab) {
+        indentSelection();
+        event->accept();
+        return;
+    }
+    if (!hasCommandModifier && event->key() == Qt::Key_Backtab) {
+        unindentSelection();
+        event->accept();
+        return;
+    }
+    QPlainTextEdit::keyPressEvent(event);
 }
 
 void TexEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
@@ -173,4 +398,3 @@ void TexEditor::highlightCurrentLine()
     }
     setExtraSelections(selections);
 }
-
